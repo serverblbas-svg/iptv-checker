@@ -58,7 +58,11 @@ class M3UManager:
                 group_match = re.search(r'group-title="([^"]*)"', line)
                 group = group_match.group(1) if group_match else 'Unknown'
                 name = line.split(',')[-1] if ',' in line else 'Unknown'
-                current_channel = {'name': name, 'group': group, 'url': '', 'logo': '', 'tvg_id': ''}
+                logo_match = re.search(r'tvg-logo="([^"]*)"', line)
+                logo = logo_match.group(1) if logo_match else ''
+                tvg_id_match = re.search(r'tvg-id="([^"]*)"', line)
+                tvg_id = tvg_id_match.group(1) if tvg_id_match else ''
+                current_channel = {'name': name, 'group': group, 'url': '', 'logo': logo, 'tvg_id': tvg_id}
             elif line.startswith('http') and current_channel:
                 current_channel['url'] = line
                 current_channel['id'] = str(len(self.channels) + 1)
@@ -74,39 +78,118 @@ class M3UManager:
     def get_groups(self):
         return sorted(list(self.groups))
 
+    def get_channels_by_group(self, group_name):
+        return [ch for ch in self.channels if ch['group'] == group_name][:20]
+
+    def get_stats(self):
+        return {
+            'total': len(self.channels),
+            'groups': len(self.groups),
+            'last_update': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.last_update)) if self.last_update else 'Never'
+        }
+
 m3u_manager = M3UManager()
+
+# ==================== Helpers ====================
+def get_main_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 گەڕان", callback_data='search')],
+        [InlineKeyboardButton("📋 لیستی گرووپەکان", callback_data='groups')],
+        [InlineKeyboardButton("📊 زانیاری", callback_data='stats')],
+        [InlineKeyboardButton("🔄 نوێکردنەوە", callback_data='refresh')]
+    ])
 
 # ==================== Handlers ====================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await m3u_manager.load_m3u()
-    keyboard = [
-        [InlineKeyboardButton("🔍 گەڕان", callback_data='search')],
-        [InlineKeyboardButton("📋 لیستی گرووپەکان", callback_data='groups')],
-        [InlineKeyboardButton("📊 زانیاری", callback_data='stats')]
-    ]
-    await update.message.reply_text("👋 بەخێربێن بۆ بۆتی M3U!", reply_markup=InlineKeyboardMarkup(keyboard))
+    await update.message.reply_text("👋 بەخێربێن بۆ بۆتی M3U!\n\n🔹 بۆ گەڕان ناوی کەناڵ بنێرە\n🔹 یان لە دوگمەکان هەڵبژێرە:", reply_markup=get_main_menu())
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.message.text
+    await m3u_manager.load_m3u()
     results = m3u_manager.search(query)
     if not results:
-        await update.message.reply_text("❌ هیچ کەناڵێک نەدۆزرایەوە.")
+        await update.message.reply_text("❌ هیچ کەناڵێک نەدۆزرایەوە.\n\n🔁 دووبارە هەوڵبدەرە یان بگەڕێوە:", reply_markup=get_main_menu())
         return
-    text = f"🔍 ئەنجامەکان بۆ: {query}\n"
+    text = f"🔍 ئەنجامەکان بۆ: *{query}*\n\n"
     keyboard = []
     for ch in results[:10]:
         CHANNEL_CACHE[ch['id']] = ch
         keyboard.append([InlineKeyboardButton(ch['name'], callback_data=f"play_{ch['id']}")])
-    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+    keyboard.append([InlineKeyboardButton("⬅️ گەڕانەوە", callback_data='back')])
+    await update.message.reply_text(text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(keyboard))
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if query.data.startswith('play_'):
-        ch = CHANNEL_CACHE.get(query.data.split('_')[1])
-        await query.edit_message_text(f"📺 {ch['name']}\n🔗 {ch['url']}")
-    elif query.data == 'search':
-        await query.edit_message_text("تکایە ناوی کەناڵ بنێرە:")
+    data = query.data
+
+    if data.startswith('play_'):
+        ch = CHANNEL_CACHE.get(data.split('_')[1])
+        if not ch:
+            await query.edit_message_text("❌ کەناڵەکە نەدۆزرایەوە.\n\n🔁 دووبارە هەوڵبدەرە:", reply_markup=get_main_menu())
+            return
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("▶️ ناردنی لینک", callback_data=f"send_{ch['id']}")],
+            [InlineKeyboardButton("⬅️ گەڕانەوە", callback_data='back')]
+        ])
+        text = f"📺 *{ch['name']}*\n\n👥 گرووپ: {ch['group']}\n🔗 {ch['url'][:60]}..."
+        await query.edit_message_text(text, parse_mode='Markdown', reply_markup=keyboard)
+
+    elif data.startswith('send_'):
+        ch = CHANNEL_CACHE.get(data.split('_')[1])
+        if not ch:
+            await query.edit_message_text("❌ کەناڵەکە نەدۆزرایەوە.", reply_markup=get_main_menu())
+            return
+        await query.message.reply_text(f"📺 {ch['name']}\n\n🔗 {ch['url']}")
+
+    elif data == 'search':
+        await query.edit_message_text("🔍 تکایە ناوی کەناڵ بنێرە:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ گەڕانەوە", callback_data='back')]]))
+
+    elif data == 'groups':
+        await m3u_manager.load_m3u()
+        groups = m3u_manager.get_groups()
+        if not groups:
+            await query.edit_message_text("❌ هیچ گرووپێک نییە.", reply_markup=get_main_menu())
+            return
+        keyboard = []
+        for group in groups[:20]:
+            keyboard.append([InlineKeyboardButton(group, callback_data=f"group_{quote(group)}")])
+        keyboard.append([InlineKeyboardButton("⬅️ گەڕانەوە", callback_data='back')])
+        await query.edit_message_text("📋 گرووپەکان:\n", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith('group_'):
+        group_name = data.split('_', 1)[1]
+        # URL decode
+        import urllib.parse
+        group_name = urllib.parse.unquote(group_name)
+        channels = m3u_manager.get_channels_by_group(group_name)
+        if not channels:
+            await query.edit_message_text("❌ هیچ کەناڵێک لەم گرووپەدا نییە.", reply_markup=get_main_menu())
+            return
+        keyboard = []
+        for ch in channels:
+            CHANNEL_CACHE[ch['id']] = ch
+            keyboard.append([InlineKeyboardButton(ch['name'], callback_data=f"play_{ch['id']}")])
+        keyboard.append([InlineKeyboardButton("⬅️ گەڕانەوە", callback_data='groups')])
+        await query.edit_message_text(f"📋 {group_name}\n\n", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data == 'stats':
+        await m3u_manager.load_m3u()
+        stats = m3u_manager.get_stats()
+        text = f"📊 زانیاری:\n\n📺 کۆی کەناڵەکان: *{stats['total']}*\n📁 کۆی گرووپەکان: *{stats['groups']}*\n🕐 دوایین نوێکردنەوە: {stats['last_update']}"
+        await query.edit_message_text(text, parse_mode='Markdown', reply_markup=get_main_menu())
+
+    elif data == 'refresh':
+        await query.edit_message_text("🔄 نوێکردنەوەی لیست...")
+        success = await m3u_manager.load_m3u(force=True)
+        if success:
+            await query.edit_message_text("✅ لیستەکە نوێکرایەوە!\n\n📺 {0} کەناڵ\n📁 {1} گرووپ".format(len(m3u_manager.channels), len(m3u_manager.groups)), reply_markup=get_main_menu())
+        else:
+            await query.edit_message_text("❌ هەڵە لە نوێکردنەوە.\n\n🔁 دووبارە هەوڵبدەرە:", reply_markup=get_main_menu())
+
+    elif data == 'back':
+        await query.edit_message_text("👋 بەخێربێن!\n\n🔹 بۆ گەڕان ناوی کەناڵ بنێرە\n🔹 یان لە دوگمەکان هەڵبژێرە:", reply_markup=get_main_menu())
 
 def main():
     app = ApplicationBuilder().token(TOKEN).build()
