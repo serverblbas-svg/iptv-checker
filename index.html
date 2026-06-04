@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+import asyncio
+import aiohttp
+import logging
+import os
+import re
+import time
+import traceback
+from urllib.parse import quote
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder, ContextTypes, CommandHandler,
+    MessageHandler, CallbackQueryHandler, filters
+)
+
+# ==================== Config ====================
+TOKEN = '8521792316:AAF5IezIv4JKY1BMAftKp4ccr5AFu_8X5yc'
+M3U_URL = 'https://raw.githubusercontent.com/serverblbas-svg/iptveditor/refs/heads/main/serverblbas_m3u8.m3u'
+
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+CHANNEL_CACHE = {}
+
+# ==================== M3U Manager ====================
+class M3UManager:
+    def __init__(self):
+        self.channels = []
+        self.groups = set()
+        self.last_update = 0
+        self.update_interval = 300
+
+    async def load_m3u(self, force=False):
+        if not force and time.time() - self.last_update < self.update_interval and self.channels:
+            return True
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(M3U_URL) as response:
+                    if response.status == 200:
+                        content = await response.text()
+                        self._parse_m3u(content)
+                        self.last_update = time.time()
+                        return True
+        except Exception as e:
+            logger.error(f"Error: {e}")
+        return False
+
+    def _parse_m3u(self, content):
+        self.channels = []
+        self.groups = set()
+        lines = content.split('\n')
+        current_channel = None
+        line_count = 0
+        for line in lines:
+            line = line.strip()
+            line_count += 1
+            if line.startswith('#EXTINF'):
+                group_match = re.search(r'group-title="([^"]*)"', line)
+                group = group_match.group(1) if group_match else 'Unknown'
+                name = line.split(',')[-1] if ',' in line else 'Unknown'
+                current_channel = {'name': name, 'group': group, 'url': '', 'logo': '', 'tvg_id': ''}
+            elif line.startswith('http') and current_channel:
+                current_channel['url'] = line
+                current_channel['id'] = str(len(self.channels) + 1)
+                self.channels.append(current_channel)
+                self.groups.add(current_channel['group'])
+                current_channel = None
+        logger.info(f"Parsed {len(self.channels)} channels.")
+
+    def search(self, query):
+        query = query.lower()
+        return [ch for ch in self.channels if query in ch['name'].lower()][:15]
+
+    def get_groups(self):
+        return sorted(list(self.groups))
+
+m3u_manager = M3UManager()
+
+# ==================== Handlers ====================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await m3u_manager.load_m3u()
+    keyboard = [
+        [InlineKeyboardButton("🔍 گەڕان", callback_data='search')],
+        [InlineKeyboardButton("📋 لیستی گرووپەکان", callback_data='groups')],
+        [InlineKeyboardButton("📊 زانیاری", callback_data='stats')]
+    ]
+    await update.message.reply_text("👋 بەخێربێن بۆ بۆتی M3U!", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.message.text
+    results = m3u_manager.search(query)
+    if not results:
+        await update.message.reply_text("❌ هیچ کەناڵێک نەدۆزرایەوە.")
+        return
+    text = f"🔍 ئەنجامەکان بۆ: {query}\n"
+    keyboard = []
+    for ch in results[:10]:
+        CHANNEL_CACHE[ch['id']] = ch
+        keyboard.append([InlineKeyboardButton(ch['name'], callback_data=f"play_{ch['id']}")])
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data.startswith('play_'):
+        ch = CHANNEL_CACHE.get(query.data.split('_')[1])
+        await query.edit_message_text(f"📺 {ch['name']}\n🔗 {ch['url']}")
+    elif query.data == 'search':
+        await query.edit_message_text("تکایە ناوی کەناڵ بنێرە:")
+
+def main():
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler('start', start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
